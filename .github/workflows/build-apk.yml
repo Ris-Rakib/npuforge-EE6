@@ -53,7 +53,6 @@ jobs:
             exit 1
           fi
 
-          echo "Using sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses > /dev/null 2>&1 || true
 
           for attempt in 1 2 3; do
@@ -62,10 +61,6 @@ jobs:
               break
             fi
             if [ "$attempt" -eq 3 ]; then
-              echo "Installed platforms:"
-              ls -la "$ANDROID_HOME/platforms" || true
-              echo "Installed NDKs:"
-              ls -la "$ANDROID_HOME/ndk" || true
               exit 1
             fi
             sleep 10
@@ -75,14 +70,46 @@ jobs:
             ln -s "$ANDROID_HOME/platforms/android-37.0" "$ANDROID_HOME/platforms/android-37"
           fi
 
-      - name: Stage Hexagon V85 QAIRT Libraries
+      - name: Download Latest Upstream npuforge Release & Extract Assets
         run: |
+          set -e
+          rm -rf /tmp/npuforge_rel
+          mkdir -p /tmp/npuforge_rel/unpacked npuforge/app/src/main/assets npuforge/app/src/main/jniLibs/arm64-v8a
+
+          APK_URL=$(curl -fsSL https://api.github.com/repos/AbrahamPaulJ/npuforge/releases/latest \
+            | python3 -c "import sys, json; data = json.load(sys.stdin); apks = [a['browser_download_url'] for a in data.get('assets', []) if a['name'].endswith('.apk')]; print(apks[0] if apks else '')")
+
+          if [ -z "$APK_URL" ]; then
+            echo "No APK asset found in latest release, checking all releases..."
+            APK_URL=$(curl -fsSL https://api.github.com/repos/AbrahamPaulJ/npuforge/releases \
+              | python3 -c "import sys, json; rels = json.load(sys.stdin); apks = [a['browser_download_url'] for r in rels for a in r.get('assets', []) if a['name'].endswith('.apk')]; print(apks[0] if apks else '')")
+          fi
+
+          test -n "$APK_URL"
+          echo "Downloading upstream release APK: $APK_URL"
+          curl -fSL -o /tmp/npuforge_rel/upstream.apk "$APK_URL"
+          unzip -q /tmp/npuforge_rel/upstream.apk -d /tmp/npuforge_rel/unpacked
+
+          if [ -d /tmp/npuforge_rel/unpacked/assets ]; then
+            cp -rn /tmp/npuforge_rel/unpacked/assets/* npuforge/app/src/main/assets/ || cp -r /tmp/npuforge_rel/unpacked/assets/* npuforge/app/src/main/assets/
+          fi
+
+          if [ -d /tmp/npuforge_rel/unpacked/lib/arm64-v8a ]; then
+            cp -rn /tmp/npuforge_rel/unpacked/lib/arm64-v8a/* npuforge/app/src/main/jniLibs/arm64-v8a/ || cp -r /tmp/npuforge_rel/unpacked/lib/arm64-v8a/* npuforge/app/src/main/jniLibs/arm64-v8a/
+          fi
+
+          test -f npuforge/app/src/main/assets/components_sdxl/clip_requirements.json
+          echo "Verified components_sdxl/clip_requirements.json is present."
+
+      - name: Overlay Hexagon V85 QAIRT Binaries & Libraries from local-dream-EE6
+        run: |
+          set -e
           mkdir -p npuforge/app/src/main/jniLibs/arm64-v8a
           find local-dream -type f \( \
             -name "libQnnHtpV85*.so" -o \
             -name "libQnnHtp.so" -o \
             -name "libQnnSystem.so" \
-          \) -exec cp -v {} npuforge/app/src/main/jniLibs/arm64-v8a/ \;
+          \) -exec cp -vf {} npuforge/app/src/main/jniLibs/arm64-v8a/ \;
           ls -lh npuforge/app/src/main/jniLibs/arm64-v8a/
 
       - name: Ensure targetSdk 37 & NPU Manifest Feature
@@ -103,9 +130,12 @@ jobs:
           chmod +x ./gradlew
           ./gradlew assembleDebug --stacktrace
 
-      - name: Locate Built APKs
+      - name: Verify Packaged Assets & V85 Libs in Output APK
         working-directory: npuforge
-        run: find app/build/outputs/apk -type f -name "*.apk" -print
+        run: |
+          APK_PATH=$(find app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          echo "Built APK: $APK_PATH"
+          unzip -l "$APK_PATH" | grep -E "clip_requirements\.json|libQnnHtpV85"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
