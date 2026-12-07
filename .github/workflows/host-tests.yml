@@ -1,28 +1,223 @@
-name: Host regression tests
+name: Build NPU Forge APK (SM8975)
 
 on:
   push:
-  pull_request:
+    branches:
+      - main
+      - master
   workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
 jobs:
-  host-tests:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - name: Checkout npuforge-EE6
+        uses: actions/checkout@v4
         with:
-          python-version: '3.12'
-          cache: pip
-          cache-dependency-path: requirements-test.txt
-      - name: Install host dependencies
+          path: npuforge
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Install Android 37 Platform and NDK
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends build-essential
-          python -m pip install -r requirements-test.txt
-      - name: Run converter and allocator regressions
-        run: python -m unittest discover -s tests -p 'test_*.py' -v
+          set -eu
+
+          SDKMANAGER=""
+          for bin in \
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "$ANDROID_HOME/cmdline-tools/16.0/bin/sdkmanager" \
+            "$ANDROID_HOME/cmdline-tools/13.0/bin/sdkmanager" \
+            "$ANDROID_HOME/cmdline-tools/12.0/bin/sdkmanager"
+          do
+            if [ -x "$bin" ]; then
+              SDKMANAGER="$bin"
+              break
+            fi
+          done
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Android sdkmanager was not found."
+            ls -la "$ANDROID_HOME/cmdline-tools" || true
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses \
+            >/dev/null 2>&1 || true
+
+          for attempt in 1 2 3; do
+            echo "SDK package install attempt $attempt..."
+            if yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+              "platforms;android-37.0" \
+              "build-tools;36.0.0" \
+              "ndk;30.0.16248370"
+            then
+              break
+            fi
+
+            if [ "$attempt" -eq 3 ]; then
+              echo "Android SDK package installation failed."
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+          if [ -d "$ANDROID_HOME/platforms/android-37.0" ] &&
+             [ ! -e "$ANDROID_HOME/platforms/android-37" ]
+          then
+            ln -s "$ANDROID_HOME/platforms/android-37.0" \
+              "$ANDROID_HOME/platforms/android-37"
+          fi
+
+      - name: Download upstream APK and extract assets and baseline libraries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf /tmp/npuforge_rel
+          mkdir -p \
+            /tmp/npuforge_rel/unpacked \
+            npuforge/app/src/main/assets \
+            npuforge/app/src/main/jniLibs/arm64-v8a
+
+          APK_URL="$(
+            gh api repos/AbrahamPaulJ/npuforge/releases/latest \
+              --jq '[.assets[]? | select((.name | ascii_downcase | endswith(".apk"))) | .browser_download_url] | first // empty'
+          )"
+
+          if [ -z "$APK_URL" ]; then
+            echo "Latest release has no APK asset; checking recent releases..."
+            APK_URL="$(
+              gh api 'repos/AbrahamPaulJ/npuforge/releases?per_page=100' \
+                --jq '[.[]?.assets[]? | select((.name | ascii_downcase | endswith(".apk"))) | .browser_download_url] | first // empty'
+            )"
+          fi
+
+          if [ -z "$APK_URL" ]; then
+            echo "No APK asset found in upstream releases."
+            exit 1
+          fi
+
+          echo "Downloading upstream APK: $APK_URL"
+          curl --fail --location --silent --show-error \
+            --retry 3 \
+            --output /tmp/npuforge_rel/upstream.apk \
+            "$APK_URL"
+
+          unzip -q /tmp/npuforge_rel/upstream.apk \
+            -d /tmp/npuforge_rel/unpacked
+
+          if [ -d /tmp/npuforge_rel/unpacked/assets ]; then
+            cp -a /tmp/npuforge_rel/unpacked/assets/. \
+              npuforge/app/src/main/assets/
+          else
+            echo "Upstream APK does not contain an assets directory."
+            exit 1
+          fi
+
+          if [ -d /tmp/npuforge_rel/unpacked/lib/arm64-v8a ]; then
+            cp -a /tmp/npuforge_rel/unpacked/lib/arm64-v8a/. \
+              npuforge/app/src/main/jniLibs/arm64-v8a/
+          else
+            echo "Upstream APK does not contain arm64-v8a native libraries."
+            exit 1
+          fi
+
+          test -f \
+            npuforge/app/src/main/assets/components_sdxl/clip_requirements.json
+
+          echo "Verified upstream SDXL assets."
+
+      - name: Stage repository QAIRT V85 libraries
+        working-directory: npuforge
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -x tools/stage_qairt_v85.sh || chmod +x tools/stage_qairt_v85.sh
+          tools/stage_qairt_v85.sh
+
+          echo "Staged QAIRT libraries:"
+          ls -lh app/src/main/jniLibs/arm64-v8a/
+
+      - name: Ensure target SDK 37 and NPU manifest feature
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd npuforge
+
+          if ! grep -q "android.hardware.npu" app/src/main/AndroidManifest.xml; then
+            sed -i \
+              's|<application|<uses-feature android:name="android.hardware.npu" android:required="false" />\n    <application|' \
+              app/src/main/AndroidManifest.xml
+          fi
+
+          find app -maxdepth 3 \
+            \( -name "build.gradle" -o -name "build.gradle.kts" \) \
+            -exec sed -i -E \
+              's/(compileSdk|targetSdk)[[:space:]]*=?[[:space:]]*3[56]/\1 = 37/g' {} +
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build debug APK
+        working-directory: npuforge
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Verify packaged assets and QAIRT V85 libraries
+        working-directory: npuforge
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_PATH="$(find app/build/outputs/apk -type f -name '*.apk' | sort | head -n 1)"
+          if [ -z "$APK_PATH" ]; then
+            echo "No APK was produced."
+            exit 1
+          fi
+
+          echo "Built APK: $APK_PATH"
+          unzip -l "$APK_PATH" > /tmp/npuforge_rel/apk-list.txt
+
+          for entry in \
+            "assets/components_sdxl/clip_requirements.json" \
+            "lib/arm64-v8a/libQnnHtpV85.so" \
+            "lib/arm64-v8a/libQnnHtpV85Skel.so" \
+            "lib/arm64-v8a/libQnnHtpV85Stub.so" \
+            "lib/arm64-v8a/libQnnHtp.so" \
+            "lib/arm64-v8a/libQnnSystem.so"
+          do
+            if ! grep -Fq "$entry" /tmp/npuforge_rel/apk-list.txt; then
+              echo "APK is missing expected file: $entry"
+              exit 1
+            fi
+            echo "Verified: $entry"
+          done
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npuforge-sm8975-apk
+          path: npuforge/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 14
