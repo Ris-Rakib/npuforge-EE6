@@ -5,6 +5,10 @@ on:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -27,20 +31,41 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android 37 Platform & NDK
         run: |
           set -e
+          SDKMANAGER=""
+          for bin in \
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "$ANDROID_HOME/cmdline-tools/16.0/bin/sdkmanager" \
+            "$ANDROID_HOME/cmdline-tools/13.0/bin/sdkmanager" \
+            "$ANDROID_HOME/cmdline-tools/12.0/bin/sdkmanager"
+          do
+            if [ -x "$bin" ]; then
+              SDKMANAGER="$bin"
+              break
+            fi
+          done
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Available cmdline-tools:"
+            ls -la "$ANDROID_HOME/cmdline-tools" || true
+            exit 1
+          fi
+
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses > /dev/null 2>&1 || true
+
           for attempt in 1 2 3; do
-            echo "SDK install attempt $attempt..."
-            if yes | sdkmanager --licenses > /dev/null 2>&1 && \
-               yes | sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "ndk;30.0.16248370"; then
+            echo "SDK package install attempt $attempt..."
+            if yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platforms;android-37.0" "build-tools;36.0.0" "ndk;30.0.16248370"; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
-              echo "sdkmanager failed after 3 attempts"
+              echo "Installed platforms:"
+              ls -la "$ANDROID_HOME/platforms" || true
+              echo "Installed NDKs:"
+              ls -la "$ANDROID_HOME/ndk" || true
               exit 1
             fi
             sleep 10
