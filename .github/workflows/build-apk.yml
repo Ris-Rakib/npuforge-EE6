@@ -11,9 +11,8 @@ permissions:
   contents: read
 
 env:
-  ANDROID_HOME: /usr/local/lib/android/sdk
-  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
   JAVA_VERSION: "21"
+  TARGET_API: "37"
 
 jobs:
   build:
@@ -33,60 +32,75 @@ jobs:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
 
-      - name: Install Android SDK platform, build tools, and NDK
+      - name: Set up Android SDK base
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: latest
+          packages: platform-tools
+
+      - name: Install Android 17 (API 37) platform, build-tools, and NDK
         shell: bash
         run: |
           set -euo pipefail
 
-          SDKMANAGER=""
-          for bin in \
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "$ANDROID_HOME/cmdline-tools/16.0/bin/sdkmanager" \
-            "$ANDROID_HOME/cmdline-tools/13.0/bin/sdkmanager" \
-            "$ANDROID_HOME/cmdline-tools/12.0/bin/sdkmanager"
-          do
-            if [ -x "$bin" ]; then
-              SDKMANAGER="$bin"
-              break
-            fi
-          done
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
 
-          test -n "$SDKMANAGER" || {
-            echo "Android sdkmanager was not found"
-            ls -la "$ANDROID_HOME/cmdline-tools" || true
+          test -x "$SDKMANAGER" || {
+            echo "sdkmanager not found at $SDKMANAGER"
             exit 1
           }
 
-          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses \
-            >/dev/null 2>&1 || true
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses || true
 
-          echo "Available relevant Android SDK packages:"
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --list \
-            | grep -E 'platforms;android-37|build-tools;36\.0\.0|ndk;30\.0\.16248370' \
-            || true
+          AVAILABLE_PACKAGES="$("$SDKMANAGER" --sdk_root="$SDK_ROOT" --list)"
+
+          # Resolve Android 17 (API 37) platform package
+          PLATFORM_PKG="$(echo "$AVAILABLE_PACKAGES" | grep -oE 'platforms;android-37[^[:space:]]*' | head -n 1 || true)"
+          if [ -z "$PLATFORM_PKG" ]; then
+            echo "ERROR: Android 17 (platforms;android-37) is not listed in sdkmanager."
+            echo "$AVAILABLE_PACKAGES" | grep -E 'platforms;android-' || true
+            exit 1
+          fi
+
+          # Resolve latest Build-Tools (prefer 37.x, fallback to 36.x)
+          BUILD_TOOLS_PKG="$(echo "$AVAILABLE_PACKAGES" | grep -oE 'build-tools;37\.[0-9]+\.[0-9]+(-rc[0-9]+)?' | sort -V | tail -n 1 || true)"
+          if [ -z "$BUILD_TOOLS_PKG" ]; then
+            BUILD_TOOLS_PKG="$(echo "$AVAILABLE_PACKAGES" | grep -oE 'build-tools;36\.[0-9]+\.[0-9]+' | sort -V | tail -n 1 || true)"
+          fi
+
+          # Resolve latest available NDK (prefer 30.x, fallback to newest available)
+          NDK_PKG="$(echo "$AVAILABLE_PACKAGES" | grep -oE 'ndk;30\.[0-9]+\.[0-9]+' | sort -V | tail -n 1 || true)"
+          if [ -z "$NDK_PKG" ]; then
+            NDK_PKG="$(echo "$AVAILABLE_PACKAGES" | grep -oE 'ndk;[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1 || true)"
+          fi
+
+          echo "Installing packages:"
+          echo "  Platform:    $PLATFORM_PKG"
+          echo "  Build-Tools: $BUILD_TOOLS_PKG"
+          echo "  NDK:         $NDK_PKG"
 
           for attempt in 1 2 3; do
-            echo "Android SDK package install attempt $attempt..."
-
-            if "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
-              "platforms;android-37" \
-              "build-tools;36.0.0" \
-              "ndk;30.0.16248370"
+            echo "Android SDK install attempt $attempt..."
+            if "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+              "$PLATFORM_PKG" \
+              "$BUILD_TOOLS_PKG" \
+              "$NDK_PKG"
             then
               break
             fi
 
             if [ "$attempt" -eq 3 ]; then
-              echo "Android SDK package installation failed"
+              echo "Android SDK package installation failed after 3 attempts"
               exit 1
             fi
-
             sleep 10
           done
 
-          test -d "$ANDROID_HOME/platforms/android-37"
-          test -d "$ANDROID_HOME/build-tools/36.0.0"
-          test -d "$ANDROID_HOME/ndk/30.0.16248370"
+          # Export resolved NDK path for Gradle if needed
+          NDK_DIR="$SDK_ROOT/${NDK_PKG//;/\/}"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
 
       - name: Download upstream APK and extract app resources
         env:
@@ -107,7 +121,6 @@ jobs:
 
           if [ -z "$APK_URL" ]; then
             echo "Latest upstream release has no APK asset; checking recent releases."
-
             APK_URL="$(
               gh api 'repos/AbrahamPaulJ/npuforge/releases?per_page=100' \
                 --jq '[.[]?.assets[]? | select(.name | ascii_downcase | endswith(".apk")) | .browser_download_url] | first // empty'
@@ -150,7 +163,7 @@ jobs:
           tools/stage_qairt_v85.sh
           ls -lh app/src/main/jniLibs/arm64-v8a/
 
-      - name: Ensure target SDK 37 and NPU manifest feature
+      - name: Ensure target SDK 37 (Android 17) and NPU manifest feature
         working-directory: npuforge
         shell: bash
         run: |
@@ -162,10 +175,19 @@ jobs:
               app/src/main/AndroidManifest.xml
           fi
 
-          find app -maxdepth 3 \
+          # Patch compileSdk / targetSdk in Groovy & Kotlin Gradle files
+          find . -maxdepth 3 \
             \( -name "build.gradle" -o -name "build.gradle.kts" \) \
             -exec sed -i -E \
-              's/(compileSdk|targetSdk)[[:space:]]*=?[[:space:]]*3[56]/\1 = 37/g' {} +
+              's/(compileSdk|targetSdk)[[:space:]]*=?[[:space:]]*3[0-6]/\1 = 37/g' {} +
+
+          # Patch libs.versions.toml or gradle.properties if SDK versions are centralized there
+          if [ -f gradle/libs.versions.toml ]; then
+            sed -i -E 's/(compileSdk|targetSdk)[[:space:]]*=[[:space:]]*"3[0-6]"/\1 = "37"/g' gradle/libs.versions.toml
+          fi
+          if [ -f gradle.properties ]; then
+            sed -i -E 's/(compileSdk|targetSdk)=3[0-6]/\1=37/g' gradle.properties
+          fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
