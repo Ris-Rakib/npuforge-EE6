@@ -375,6 +375,14 @@ object Converter {
             // `res/` (a directory: the template's graph variants) is copied one file at a time,
             // only for a variant this conversion builds ([variantLib]).
             if (name == VARIANT_DIR) continue
+            if (Build.SOC_MODEL == "SM8975") {
+                tpl.walkTopDown().filter { it.isFile && it.name.startsWith("htp_config") && it.extension == "json" }.forEach { cfgFile ->
+                    val updated = cfgFile.readText()
+                        .replace(Regex("\"dsp_arch\"\\s*:\\s*\"[^\"]+\""), "\"dsp_arch\": \"v85\"")
+                        .replace(Regex("\"soc_model\"\\s*:\\s*\\d+"), "\"soc_model\": 103")
+                    cfgFile.writeText(updated)
+                }
+            }
             context.assets.open("$templateDirectory/$name").use { input ->
                 File(tpl, name).outputStream().use { input.copyTo(it) }
             }
@@ -436,6 +444,7 @@ object Converter {
         "SM8750" -> "8elite"
         "SM8850" -> "8gen5"
         "SM8450", "SM8475" -> "8gen1"
+        "SM8975" -> "sm8975"
         else -> Build.SOC_MODEL.lowercase()
     }
 
