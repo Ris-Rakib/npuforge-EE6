@@ -32,8 +32,20 @@ jobs:
 
       - name: Install Android 37 Platform & NDK
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "ndk;30.0.16248370" || true
+          set -e
+          for attempt in 1 2 3; do
+            echo "SDK install attempt $attempt..."
+            if yes | sdkmanager --licenses > /dev/null 2>&1 && \
+               yes | sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "ndk;30.0.16248370"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "sdkmanager failed after 3 attempts"
+              exit 1
+            fi
+            sleep 10
+          done
+
           if [ -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
             ln -s "$ANDROID_HOME/platforms/android-37.0" "$ANDROID_HOME/platforms/android-37"
           fi
@@ -76,4 +88,3 @@ jobs:
           name: npuforge-sm8975-apk
           path: npuforge/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
-          
